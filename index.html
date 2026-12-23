@@ -3241,7 +3241,7 @@
     function getGasEndpointUrl() {
       const saved = String(localStorage.getItem(API_URL_KEY) || '').trim();
       if (saved) return saved;
-      if (DEFAULT_GAS_ENDPOINT && !DEFAULT_GAS_ENDPOINT.includes('GANTI_DENGAN_DEPLOYMENT_ID_ANDA')) {
+      if (DEFAULT_GAS_ENDPOINT && !DEFAULT_GAS_ENDPOINT.includes('https://script.google.com/macros/s/AKfycbw3zllhXrruQF82I0z-8lLDIj16ZWS00pbRPMvThiSDo1D7X15-L7oprwlXuJUCaFwq2A/exec')) {
         return DEFAULT_GAS_ENDPOINT;
       }
       return '';
