@@ -766,6 +766,7 @@
         </span>
         <h2 class="text-xl font-extrabold text-white pt-1">Menunggu Otorisasi ROSP01</h2>
         <p id="waiting-user-name" class="text-sm font-bold text-emerald-200">Petugas Unit</p>
+        <p id="waiting-sync-status" class="hidden mono text-[10px] font-bold text-orange-200/95 bg-[#2E1109]/80 border border-[#EF5A31]/60 rounded-lg px-3 py-1.5 mt-2"></p>
       </div>
       <div class="flex items-center justify-center gap-2 pt-2">
         <button type="button" onclick="cancelPendingAuthRequest()"
@@ -882,7 +883,7 @@
      */
     const STORAGE_KEY = 'ros_pharmacist_state_v9';
     const API_URL_KEY = 'ros_pharmacist_gas_url_v1';
-    // Endpoint GAS permanen untuk koneksi otomatis ke Web App Log Pasien - ROS
+    // Endpoint GAS permanen untuk koneksi otomatis ke Web App Log Pasien - ROS & Otorisasi lintas perangkat
     const DEFAULT_GAS_ENDPOINT = 'https://script.google.com/macros/s/AKfycbwyOx7xDUxuYjD-_J8iwtsSEncQyQ-g2JRytAEuTmn_xNI7RqDQ44U2Zm9syS4fZQel7g/exec';
     const PETUGAS_NAMES_KEY = 'ros_pharmacist_petugas_names_v1';
     const BRIDGE_CURSOR_KEY = 'ros_pharmacist_bridge_cursor_v1';
@@ -893,6 +894,8 @@
     const AUTH_DECISION_KEY = 'ros_pharmacist_auth_decision_v1';
     const AUTH_DECISIONS_MAP_KEY = 'ros_pharmacist_auth_decisions_v2';
     const BRIDGE_CHANNEL_NAME = 'ros_pharmacy_bridge';
+    const AUTH_BROADCAST_GRACE_MS = 15000;
+    const GAS_REQUEST_TIMEOUT_MS = 12000;
 
     const ROLE_PASSWORDS = {
       'ROS00': 'majubersama08',
@@ -1044,7 +1047,12 @@
     let gasSyncTimer = null;
     let lastShownAuthReqIds = new Set();
     let isAuthFetchInFlight = false;
+    let isSyncingAuthRequest = false;
+    let pendingAuthForceRefresh = false;
+    let lastAuthSyncError = null;
     let lastRenderedAuthSignature = '';
+    let remotePendingAuthCache = [];
+    let recentBroadcastPendingMap = new Map();
     let bridgeChannel = null;
     let loginLogoTapCount = 0;
     let loginLogoTapTimer = null;
@@ -1136,21 +1144,28 @@
       return id;
     }
 
+    function isValidGasExecUrl(url) {
+      const clean = String(url || '').trim();
+      return Boolean(
+        clean &&
+        /^https:\/\/script\.google\.com\/macros\/(?:u\/\d+\/)?s\/[^/]+\/exec(?:\?.*)?$/i.test(clean) &&
+        !clean.includes('GANTI_DENGAN_DEPLOYMENT_ID_ANDA')
+      );
+    }
+
     function getGasEndpointUrl() {
+      if (isValidGasExecUrl(DEFAULT_GAS_ENDPOINT)) {
+        return DEFAULT_GAS_ENDPOINT.trim();
+      }
       try {
         const saved = localStorage.getItem(API_URL_KEY);
-        if (saved && saved.trim()) return saved.trim();
+        if (isValidGasExecUrl(saved)) return saved.trim();
       } catch (e) {}
       return DEFAULT_GAS_ENDPOINT;
     }
 
     function isGasEndpointConfigured() {
-      const url = getGasEndpointUrl();
-      return Boolean(
-        url &&
-        url.startsWith('https://script.google.com/') &&
-        !url.includes('GANTI_DENGAN_DEPLOYMENT_ID_ANDA')
-      );
+      return isValidGasExecUrl(getGasEndpointUrl());
     }
 
     function showToast(title, message = '', type = 'info') {
@@ -1306,7 +1321,6 @@
           masterMedicines.forEach((med, mIdx) => {
             if (med.unitStdMap && med.unitStdMap[type] > 0) {
               const std = med.unitStdMap[type];
-              // Buat beberapa unit demonstrasi berada di <50% agar efek neon oranye langsung terlihat
               let qty = std;
               if (i <= 2 && mIdx % 11 === 0) qty = Math.max(0, Math.floor(std * 0.3));
               else if (i === 5 && mIdx % 7 === 0) qty = Math.max(0, Math.floor(std * 0.4));
@@ -1590,6 +1604,19 @@
       showToast('Nama Disimpan', `${currentUser.id} • ${getUserDisplayName(currentUser.id)}`, 'success');
     }
 
+    function setWaitingSyncStatus(text) {
+      const el = document.getElementById('waiting-sync-status');
+      if (!el) return;
+      const clean = String(text || '').trim();
+      if (!clean) {
+        el.textContent = '';
+        el.classList.add('hidden');
+      } else {
+        el.textContent = clean;
+        el.classList.remove('hidden');
+      }
+    }
+
     function loadPendingAuthRequests() {
       try {
         const list = JSON.parse(localStorage.getItem(AUTH_REQUESTS_KEY) || '[]');
@@ -1628,29 +1655,47 @@
       } catch (e) {}
     }
 
-    let remotePendingAuthCache = [];
-
     function normalizeAuthRequestItem(r) {
       if (!r || typeof r !== 'object') return null;
       const reqId = String(r.reqId || r.req_id || '').trim();
       const userId = String(r.userId || r.user_id || '').trim().toUpperCase();
       if (!reqId || !userId) return null;
+      const rawStatus = String(r.status === null || r.status === undefined ? '' : r.status).trim().toUpperCase();
       return {
         reqId,
         userId,
         name: String(r.name || '').trim(),
-        status: String(r.status || 'PENDING').trim().toUpperCase(),
+        status: rawStatus || 'PENDING',
         requestedAt: String(r.requestedAt || r.requested_at || new Date().toISOString()),
         decidedBy: String(r.decidedBy || r.decided_by || '').trim(),
         decidedAt: String(r.decidedAt || r.decided_at || '').trim()
       };
     }
 
+    function pruneRecentBroadcastPending(decisions, serverReqIds) {
+      const now = Date.now();
+      recentBroadcastPendingMap.forEach((entry, reqId) => {
+        if (!entry || !entry.req || (now - entry.receivedAt) > AUTH_BROADCAST_GRACE_MS) {
+          recentBroadcastPendingMap.delete(reqId);
+          return;
+        }
+        if (decisions && decisions[reqId]) {
+          recentBroadcastPendingMap.delete(reqId);
+          return;
+        }
+        if (serverReqIds && serverReqIds.has(reqId)) {
+          recentBroadcastPendingMap.delete(reqId);
+        }
+      });
+    }
+
     function getAuthListSignature(list) {
-      return (Array.isArray(list) ? list : [])
+      const itemsSig = (Array.isArray(list) ? list : [])
         .map(r => `${r.reqId}:${r.status || 'PENDING'}`)
         .sort()
         .join('|');
+      const errSig = lastAuthSyncError ? `${lastAuthSyncError.code}:${lastAuthSyncError.message}` : 'OK';
+      return `${itemsSig}##${errSig}`;
     }
 
     function mergeIntoRemotePendingCache(rawReq) {
@@ -1658,6 +1703,14 @@
       if (!req) return;
       const decisions = loadAuthDecisionsMap();
       if (req.status !== 'PENDING' || decisions[req.reqId]) return;
+
+      recentBroadcastPendingMap.forEach((entry, oldReqId) => {
+        if (entry && entry.req && entry.req.userId === req.userId && oldReqId !== req.reqId) {
+          recentBroadcastPendingMap.delete(oldReqId);
+        }
+      });
+      recentBroadcastPendingMap.set(req.reqId, { req, receivedAt: Date.now() });
+
       remotePendingAuthCache = remotePendingAuthCache.filter(
         r => r && r.reqId !== req.reqId && !(r.userId === req.userId && String(r.status || 'PENDING').toUpperCase() === 'PENDING')
       );
@@ -1671,21 +1724,181 @@
       if (!modalBox || modalBox.dataset.modalType !== 'auth-requests') return;
       const sig = getAuthListSignature(getMergedPendingAuthRequests());
       if (force || sig !== lastRenderedAuthSignature) {
-        openAuthRequestsModal();
+        openAuthRequestsModal(true);
       }
+    }
+
+    function classifyGasError(errorMsg, rawText, resUrl) {
+      const urlStr = String(resUrl || '');
+      const textStr = String(rawText || '');
+      const msgStr = String(errorMsg || '');
+
+      if (
+        urlStr.includes('accounts.google.com') ||
+        /ServiceLogin|accounts\.google\.com/i.test(textStr) ||
+        /<!doctype\s+html|<html/i.test(textStr)
+      ) {
+        return {
+          code: 'AUTH_PERMISSION',
+          message: 'Akses Web App GAS belum diatur ke "Anyone" atau URL /exec tidak valid.'
+        };
+      }
+      if (/tidak dikenal/i.test(msgStr)) {
+        return {
+          code: 'OUTDATED_DEPLOY',
+          message: 'Backend GAS masih versi lama. Lakukan Deploy -> Edit -> New Version.'
+        };
+      }
+      if (/sibuk/i.test(msgStr)) {
+        return {
+          code: 'BUSY',
+          message: 'Server GAS sedang sibuk, mencoba ulang otomatis...'
+        };
+      }
+      return {
+        code: 'NETWORK_ERROR',
+        message: msgStr || 'Gagal menghubungi backend GAS.'
+      };
+    }
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = GAS_REQUEST_TIMEOUT_MS) {
+      const hasAbort = typeof AbortController !== 'undefined';
+      const controller = hasAbort ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const opts = controller ? Object.assign({}, options, { signal: controller.signal }) : options;
+        return await fetch(url, opts);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    function gasJsonpRequest(baseUrl, paramsObj, timeoutMs = GAS_REQUEST_TIMEOUT_MS) {
+      return new Promise((resolve) => {
+        const cbName = `__rosGasCb_${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+        const script = document.createElement('script');
+        let settled = false;
+
+        const cleanup = () => {
+          try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+          if (script.parentNode) script.parentNode.removeChild(script);
+        };
+
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ ok: false, errorCode: 'TIMEOUT', error: 'Koneksi backend GAS timeout.' });
+        }, timeoutMs);
+
+        window[cbName] = (data) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          cleanup();
+          if (data && typeof data === 'object') {
+            if (data.ok === true) {
+              resolve({ ok: true, data, transport: 'jsonp' });
+            } else {
+              const info = classifyGasError(data.error || data.reason, '', '');
+              resolve({
+                ok: false,
+                data,
+                transport: 'jsonp',
+                errorCode: info.code,
+                error: info.message
+              });
+            }
+          } else {
+            resolve({ ok: false, errorCode: 'INVALID_RESPONSE', error: 'Respons JSONP GAS tidak valid.' });
+          }
+        };
+
+        script.onerror = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          cleanup();
+          resolve({ ok: false, errorCode: 'NETWORK_ERROR', error: 'Gagal memuat endpoint GAS (periksa deployment & akses Anyone).' });
+        };
+
+        const params = new URLSearchParams();
+        Object.keys(paramsObj || {}).forEach(k => {
+          const v = paramsObj[k];
+          if (v !== undefined && v !== null && typeof v !== 'object') {
+            params.set(k, String(v));
+          }
+        });
+        params.set('callback', cbName);
+        params.set('_ts', String(Date.now()));
+        const sep = baseUrl.includes('?') ? '&' : '?';
+        script.src = `${baseUrl}${sep}${params.toString()}`;
+        script.async = true;
+        document.head.appendChild(script);
+      });
+    }
+
+    async function fetchGasGetWithFallback(paramsObj) {
+      if (!isGasEndpointConfigured()) {
+        return {
+          ok: false,
+          skipped: true,
+          errorCode: 'NOT_CONFIGURED',
+          error: 'Endpoint GAS belum diisi URL /exec (hanya mode browser yang sama).'
+        };
+      }
+      const baseUrl = getGasEndpointUrl();
+      const params = new URLSearchParams();
+      Object.keys(paramsObj || {}).forEach(k => {
+        const v = paramsObj[k];
+        if (v !== undefined && v !== null && typeof v !== 'object') {
+          params.set(k, String(v));
+        }
+      });
+      params.set('_ts', String(Date.now()));
+      const sep = baseUrl.includes('?') ? '&' : '?';
+
+      // Percobaan 1: fetch GET standar
+      try {
+        const res = await fetchWithTimeout(`${baseUrl}${sep}${params.toString()}`, { cache: 'no-store' });
+        const rawText = await res.text();
+        let data = null;
+        try { data = JSON.parse(rawText); } catch (parseErr) { data = null; }
+        if (data && typeof data === 'object') {
+          if (data.ok === true) return { ok: true, data, transport: 'fetch-get' };
+          const info = classifyGasError(data.error || data.reason, '', res.url);
+          return { ok: false, data, transport: 'fetch-get', errorCode: info.code, error: info.message };
+        }
+        const info = classifyGasError('Respons GAS bukan JSON.', rawText, res.url);
+        if (info.code === 'AUTH_PERMISSION') {
+          return { ok: false, transport: 'fetch-get', errorCode: info.code, error: info.message };
+        }
+      } catch (getErr) {
+        console.warn('GAS fetch GET gagal, mencoba fallback JSONP:', getErr);
+      }
+
+      // Percobaan 2: JSONP GET (menembus batasan CORS/redirect pada file://, WebView & Safari ketat)
+      return await gasJsonpRequest(baseUrl, paramsObj, GAS_REQUEST_TIMEOUT_MS);
     }
 
     /**
      * Mengirim aksi otorisasi ke GAS via POST (utama), dengan fallback otomatis
-     * ke GET bila POST gagal akibat jaringan/CORS/WebView.
+     * ke GET fetch dan JSONP bila POST gagal akibat jaringan/CORS/WebView.
      */
     async function sendAuthActionToGas(action, payloadObj) {
-      if (!isGasEndpointConfigured()) return { ok: false, skipped: true };
+      if (!isGasEndpointConfigured()) {
+        return {
+          ok: false,
+          skipped: true,
+          errorCode: 'NOT_CONFIGURED',
+          error: 'Endpoint GAS belum diisi URL /exec (hanya mode browser yang sama).'
+        };
+      }
       const baseUrl = getGasEndpointUrl();
 
       // Percobaan 1: POST JSON (text/plain agar bebas CORS preflight)
       try {
-        const res = await fetch(baseUrl, {
+        const res = await fetchWithTimeout(baseUrl, {
           method: 'POST',
           cache: 'no-store',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -1695,64 +1908,83 @@
         let data = null;
         try { data = JSON.parse(rawText); } catch (parseErr) { data = null; }
         if (data && typeof data === 'object') {
-          if (data.ok === true) return { ok: true, data };
-          // Penolakan eksplisit dari backend (misal ALREADY_DECIDED) tidak perlu diulang via GET
-          return { ok: false, data, error: data.error || data.reason || 'Backend menolak permintaan.' };
+          if (data.ok === true) return { ok: true, data, transport: 'fetch-post' };
+          const info = classifyGasError(data.error || data.reason, '', res.url);
+          return { ok: false, data, transport: 'fetch-post', errorCode: info.code, error: info.message };
+        }
+        const info = classifyGasError('Respons POST GAS bukan JSON.', rawText, res.url);
+        if (info.code === 'AUTH_PERMISSION') {
+          return { ok: false, transport: 'fetch-post', errorCode: info.code, error: info.message };
         }
       } catch (postErr) {
-        console.warn(`GAS POST ${action} gagal, mencoba fallback GET:`, postErr);
+        console.warn(`GAS POST ${action} gagal, mencoba fallback GET/JSONP:`, postErr);
       }
 
-      // Percobaan 2: Fallback GET
-      try {
-        const params = new URLSearchParams();
-        params.set('action', action);
-        const sourceObj = (payloadObj && payloadObj.request && typeof payloadObj.request === 'object')
-          ? payloadObj.request
-          : (payloadObj || {});
-        Object.keys(sourceObj).forEach(k => {
-          const v = sourceObj[k];
-          if (v !== undefined && v !== null && typeof v !== 'object') {
-            params.set(k, String(v));
-          }
-        });
-        params.set('_ts', String(Date.now()));
-        const sep = baseUrl.includes('?') ? '&' : '?';
-        const res = await fetch(`${baseUrl}${sep}${params.toString()}`, { cache: 'no-store' });
-        const rawText = await res.text();
-        const data = JSON.parse(rawText);
-        if (data && data.ok === true) return { ok: true, data };
-        return { ok: false, data, error: (data && (data.error || data.reason)) || 'Fallback GET gagal.' };
-      } catch (getErr) {
-        console.warn(`GAS GET fallback ${action} gagal:`, getErr);
-        return { ok: false, error: getErr && getErr.message ? getErr.message : 'Gagal menghubungi server.' };
-      }
+      // Percobaan 2 & 3: Fallback GET fetch -> JSONP
+      const sourceObj = (payloadObj && payloadObj.request && typeof payloadObj.request === 'object')
+        ? payloadObj.request
+        : (payloadObj || {});
+      const getParams = { action };
+      Object.keys(sourceObj).forEach(k => {
+        const v = sourceObj[k];
+        if (v !== undefined && v !== null && typeof v !== 'object') {
+          getParams[k] = v;
+        }
+      });
+      return await fetchGasGetWithFallback(getParams);
     }
 
     async function syncPendingAuthRequestToGas(req) {
-      if (!req || !isGasEndpointConfigured()) return;
-      const result = await sendAuthActionToGas('create_auth_request', {
-        request: {
-          reqId: req.reqId,
-          userId: req.userId,
-          name: req.name,
-          requestedAt: req.requestedAt
-        }
-      });
-      if (result.ok) {
-        if (currentPendingAuthReq && currentPendingAuthReq.reqId === req.reqId) {
+      if (!req || !isGasEndpointConfigured() || isSyncingAuthRequest) return;
+      isSyncingAuthRequest = true;
+      try {
+        const result = await sendAuthActionToGas('create_auth_request', {
+          request: {
+            reqId: req.reqId,
+            userId: req.userId,
+            name: req.name,
+            requestedAt: req.requestedAt
+          }
+        });
+        if (!currentPendingAuthReq || currentPendingAuthReq.reqId !== req.reqId) return;
+
+        if (result.ok) {
           currentPendingAuthReq.syncedToGas = true;
+          setWaitingSyncStatus('');
+          const serverStatus = String((result.data && result.data.status) || 'PENDING').toUpperCase();
+          if (serverStatus !== 'PENDING') {
+            if (serverStatus === 'SUPERSEDED' || serverStatus === 'EXPIRED') {
+              cancelPendingAuthRequest();
+              showToast('Permintaan Diperbarui', 'Silakan ajukan login ulang.', 'warning');
+            } else {
+              handleAuthDecision({
+                reqId: req.reqId,
+                userId: req.userId,
+                approved: serverStatus === 'APPROVED',
+                status: serverStatus,
+                decidedBy: (result.data && result.data.decidedBy) || 'ROSP01',
+                decidedAt: (result.data && result.data.decidedAt) || new Date().toISOString()
+              });
+            }
+          }
+        } else if (!result.skipped) {
+          setWaitingSyncStatus(result.error || 'Menghubungkan ke server ROSP01...');
+          if (!req._gasWarned && result.errorCode !== 'BUSY') {
+            req._gasWarned = true;
+            showToast('Koneksi Otorisasi Tertunda', result.error || 'Mencoba mengirim ulang ke ROSP01...', 'warning');
+          }
         }
-      } else if (!result.skipped && !req._gasWarned) {
-        req._gasWarned = true;
-        showToast('Koneksi Otorisasi Tertunda', 'Mencoba mengirim ulang ke ROSP01...', 'warning');
+      } finally {
+        isSyncingAuthRequest = false;
       }
     }
 
     function getMergedPendingAuthRequests() {
       const decisions = loadAuthDecisionsMap();
+      pruneRecentBroadcastPending(decisions, null);
       const map = new Map();
-      const all = [...loadPendingAuthRequests(), ...remotePendingAuthCache];
+      const recentList = Array.from(recentBroadcastPendingMap.values()).map(v => v.req);
+      const all = [...loadPendingAuthRequests(), ...remotePendingAuthCache, ...recentList];
       all.forEach(raw => {
         const r = normalizeAuthRequestItem(raw);
         if (!r) return;
@@ -1788,11 +2020,6 @@
       // Siarkan lokal via BroadcastChannel
       postBridgeMessage({ type: 'AUTH_REQUEST', request: req });
 
-      // Kirim ke Backend GAS jika terkonfigurasi (lintas perangkat + retry otomatis)
-      if (isGasEndpointConfigured()) {
-        syncPendingAuthRequestToGas(currentPendingAuthReq);
-      }
-
       // Tampilkan layar tunggu Memphis + GIF
       const badge = document.getElementById('waiting-user-badge');
       const nameEl = document.getElementById('waiting-user-name');
@@ -1800,12 +2027,18 @@
         badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-[#EF5A31] animate-pulse"></span><span>${escapeHtml(req.userId)}</span>`;
       }
       if (nameEl) nameEl.textContent = req.name;
+      setWaitingSyncStatus(isGasEndpointConfigured() ? '' : 'Mode lokal: hanya terhubung dengan ROSP01 di browser yang sama.');
 
       document.getElementById('login-screen')?.classList.add('hidden');
       document.getElementById('app-shell')?.classList.add('hidden');
       document.getElementById('app-shell')?.classList.remove('flex');
       document.getElementById('waiting-screen')?.classList.remove('hidden');
       restartWaitingGifPlayback();
+
+      // Kirim ke Backend GAS jika terkonfigurasi (lintas perangkat + retry otomatis)
+      if (isGasEndpointConfigured()) {
+        syncPendingAuthRequestToGas(currentPendingAuthReq);
+      }
 
       // Mulai polling keputusan lokal & GAS
       clearInterval(authPollTimer);
@@ -1826,6 +2059,7 @@
         };
         saveAuthDecisionRecord(cancelled);
         savePendingAuthRequests(loadPendingAuthRequests().filter(r => r.reqId !== reqId));
+        recentBroadcastPendingMap.delete(reqId);
         postBridgeMessage({ type: 'AUTH_DECISION', decision: cancelled });
         if (isGasEndpointConfigured()) {
           sendAuthActionToGas('decide_auth_request', {
@@ -1837,6 +2071,8 @@
         }
       }
       currentPendingAuthReq = null;
+      isSyncingAuthRequest = false;
+      setWaitingSyncStatus('');
       clearInterval(authPollTimer);
       document.getElementById('waiting-screen')?.classList.add('hidden');
       document.getElementById('login-screen')?.classList.remove('hidden');
@@ -1865,31 +2101,26 @@
       } catch (e) {}
 
       if (isGasEndpointConfigured()) {
-        // Retry pengiriman permintaan jika percobaan pertama sempat gagal
-        if (!currentPendingAuthReq.syncedToGas) {
+        // Retry pengiriman permintaan jika percobaan pertama sempat gagal (tanpa bertumpuk)
+        if (!currentPendingAuthReq.syncedToGas && !isSyncingAuthRequest) {
           syncPendingAuthRequestToGas(currentPendingAuthReq);
         }
-        try {
-          const baseUrl = getGasEndpointUrl();
-          const sep = baseUrl.includes('?') ? '&' : '?';
-          const res = await fetch(
-            `${baseUrl}${sep}action=get_auth_status&reqId=${encodeURIComponent(reqId)}&_ts=${Date.now()}`,
-            { cache: 'no-store' }
-          );
-          const data = await res.json();
-          if (!currentPendingAuthReq || currentPendingAuthReq.reqId !== reqId) return;
-          if (data && data.ok && data.item && data.item.status && data.item.status !== 'PENDING') {
+        const res = await fetchGasGetWithFallback({ action: 'get_auth_status', reqId });
+        if (!currentPendingAuthReq || currentPendingAuthReq.reqId !== reqId) return;
+        if (res.ok && res.data) {
+          if (currentPendingAuthReq.syncedToGas) setWaitingSyncStatus('');
+          if (res.data.item && res.data.item.status && res.data.item.status !== 'PENDING') {
             handleAuthDecision({
-              reqId: data.item.reqId,
-              userId: data.item.userId,
-              approved: data.item.status === 'APPROVED',
-              status: data.item.status,
-              decidedBy: data.item.decidedBy || 'ROSP01',
-              decidedAt: data.item.decidedAt || new Date().toISOString()
+              reqId: res.data.item.reqId,
+              userId: res.data.item.userId,
+              approved: res.data.item.status === 'APPROVED',
+              status: res.data.item.status,
+              decidedBy: res.data.item.decidedBy || 'ROSP01',
+              decidedAt: res.data.item.decidedAt || new Date().toISOString()
             });
           }
-        } catch (e) {
-          console.warn('Polling status otorisasi gagal:', e);
+        } else if (!res.skipped) {
+          setWaitingSyncStatus(res.error || 'Gagal cek status ke server GAS.');
         }
       }
     }
@@ -1898,8 +2129,11 @@
       if (!decision || !currentPendingAuthReq || decision.reqId !== currentPendingAuthReq.reqId) return;
       saveAuthDecisionRecord(decision);
       savePendingAuthRequests(loadPendingAuthRequests().filter(r => r.reqId !== decision.reqId));
+      recentBroadcastPendingMap.delete(decision.reqId);
       const req = currentPendingAuthReq;
       currentPendingAuthReq = null;
+      isSyncingAuthRequest = false;
+      setWaitingSyncStatus('');
       clearInterval(authPollTimer);
 
       const st = String(decision.status || (decision.approved ? 'APPROVED' : 'REJECTED')).toUpperCase();
@@ -1908,7 +2142,7 @@
       if (st === 'APPROVED' || decision.approved) {
         showToast('Otorisasi Diizinkan', `${req.userId} • ${req.name}`, 'success');
         completeLogin(req.userId, 'PETUGAS', req.name);
-      } else if (st === 'CANCELLED') {
+      } else if (st === 'CANCELLED' || st === 'SUPERSEDED' || st === 'EXPIRED') {
         document.getElementById('login-screen')?.classList.remove('hidden');
       } else {
         document.getElementById('login-screen')?.classList.remove('hidden');
@@ -1918,24 +2152,42 @@
 
     async function refreshAuthRequestsFromSources(autoNotify = false, forceRenderModal = false) {
       if (!currentUser || currentUser.role !== 'SUPERVISOR') return;
-      // Selalu segarkan dari cache lokal terlebih dahulu agar respons instan
+
+      if (!isGasEndpointConfigured()) {
+        lastAuthSyncError = {
+          code: 'NOT_CONFIGURED',
+          message: 'Endpoint GAS belum diisi URL /exec (hanya menerima permintaan dari browser yang sama).'
+        };
+        updateSupervisorAuthBadges(autoNotify);
+        syncOpenAuthModalIfChanged(forceRenderModal);
+        return;
+      }
+
+      // Segarkan dari cache lokal terlebih dahulu agar respons instan
       updateSupervisorAuthBadges(autoNotify);
       syncOpenAuthModalIfChanged(forceRenderModal);
 
-      if (!isGasEndpointConfigured() || isAuthFetchInFlight) return;
+      if (isAuthFetchInFlight) {
+        if (forceRenderModal) pendingAuthForceRefresh = true;
+        return;
+      }
+
       isAuthFetchInFlight = true;
       try {
-        const baseUrl = getGasEndpointUrl();
-        const sep = baseUrl.includes('?') ? '&' : '?';
-        const res = await fetch(`${baseUrl}${sep}action=get_auth_requests&_ts=${Date.now()}`, { cache: 'no-store' });
-        const data = await res.json();
-        if (data && data.ok && Array.isArray(data.items)) {
-          remotePendingAuthCache = data.items.map(normalizeAuthRequestItem).filter(Boolean);
-        } else if (data && data.ok === false) {
-          console.warn('GAS get_auth_requests error:', data.error);
+        const res = await fetchGasGetWithFallback({ action: 'get_auth_requests' });
+        if (res.ok && res.data && Array.isArray(res.data.items)) {
+          lastAuthSyncError = null;
+          const normalized = res.data.items.map(normalizeAuthRequestItem).filter(Boolean);
+          const serverReqIds = new Set(normalized.map(x => x.reqId));
+          remotePendingAuthCache = normalized;
+          pruneRecentBroadcastPending(loadAuthDecisionsMap(), serverReqIds);
+        } else if (!res.skipped) {
+          lastAuthSyncError = {
+            code: res.errorCode || 'NETWORK_ERROR',
+            message: res.error || 'Gagal mengambil permintaan otorisasi dari backend GAS.'
+          };
+          console.warn('GAS get_auth_requests error:', lastAuthSyncError);
         }
-      } catch (e) {
-        console.warn('Gagal mengambil permintaan otorisasi dari GAS:', e);
       } finally {
         isAuthFetchInFlight = false;
       }
@@ -1943,6 +2195,11 @@
       if (!currentUser || currentUser.role !== 'SUPERVISOR') return;
       updateSupervisorAuthBadges(autoNotify);
       syncOpenAuthModalIfChanged(forceRenderModal);
+
+      if (pendingAuthForceRefresh) {
+        pendingAuthForceRefresh = false;
+        refreshAuthRequestsFromSources(false, true);
+      }
     }
 
     function updateSupervisorAuthBadges(autoNotify = false) {
@@ -1984,15 +2241,21 @@
           showToast('Permintaan Login Baru', `${unseen[0].userId} • ${unseen[0].name}`, 'warning');
           const modalBackdrop = document.getElementById('modal-backdrop');
           if (modalBackdrop && modalBackdrop.classList.contains('hidden')) {
-            openAuthRequestsModal();
+            openAuthRequestsModal(true);
           }
         }
       }
     }
 
-    function openAuthRequestsModal() {
+    function openAuthRequestsModal(skipRefresh = false) {
       const list = getMergedPendingAuthRequests();
       lastRenderedAuthSignature = getAuthListSignature(list);
+      const syncWarningHtml = lastAuthSyncError ? `
+        <div class="p-3 rounded-xl bg-[#2E1109]/95 border border-[#EF5A31] text-[11px] font-bold text-orange-100 leading-snug">
+          ${escapeHtml(lastAuthSyncError.message)}
+        </div>
+      ` : '';
+
       openModal(`
         <div class="p-5 bg-[#041D15]/95 border-b border-white/15 flex items-center justify-between gap-2">
           <div>
@@ -2002,6 +2265,7 @@
           <button type="button" onclick="closeModal()" class="w-8 h-8 rounded-full glass-pill hover:bg-white/20 text-xs font-bold">✕</button>
         </div>
         <div class="p-5 overflow-y-auto space-y-3 flex-1">
+          ${syncWarningHtml}
           ${list.length === 0 ? `
             <div class="p-6 text-center rounded-2xl glass-subcard text-xs text-emerald-200/75 font-semibold">
               Tidak ada permintaan login yang menunggu.
@@ -2035,9 +2299,13 @@
       `, 'max-w-lg');
       const modalBox = document.getElementById('modal-box');
       if (modalBox) modalBox.dataset.modalType = 'auth-requests';
+
+      if (!skipRefresh) {
+        refreshAuthRequestsFromSources(false, false);
+      }
     }
 
-    function respondToAuthRequest(reqId, approved) {
+    async function respondToAuthRequest(reqId, approved) {
       const pending = getMergedPendingAuthRequests();
       const target = pending.find(r => r.reqId === reqId) || { reqId, userId: 'PETUGAS', name: '-' };
       const decision = {
@@ -2051,21 +2319,28 @@
       saveAuthDecisionRecord(decision);
       savePendingAuthRequests(loadPendingAuthRequests().filter(r => r.reqId !== reqId));
       remotePendingAuthCache = remotePendingAuthCache.filter(r => r.reqId !== reqId);
+      recentBroadcastPendingMap.delete(reqId);
 
       postBridgeMessage({ type: 'AUTH_DECISION', decision });
 
+      updateSupervisorAuthBadges(false);
+      showToast(approved ? 'Login Diizinkan' : 'Login Ditolak', `${target.userId} • ${target.name}`, approved ? 'success' : 'warning');
+      openAuthRequestsModal(true);
+
       if (isGasEndpointConfigured()) {
-        sendAuthActionToGas('decide_auth_request', {
+        const res = await sendAuthActionToGas('decide_auth_request', {
           reqId,
           approved: Boolean(approved),
           decidedBy: decision.decidedBy,
           status: decision.status
         });
+        if (!res.ok && !res.skipped) {
+          const reason = res.data && res.data.reason;
+          if (reason !== 'ALREADY_DECIDED' && reason !== 'ALREADY_FINALIZED') {
+            showToast('Gagal Sinkron Keputusan', res.error || 'Periksa koneksi backend GAS.', 'danger');
+          }
+        }
       }
-
-      updateSupervisorAuthBadges(false);
-      showToast(approved ? 'Login Diizinkan' : 'Login Ditolak', `${target.userId} • ${target.name}`, approved ? 'success' : 'warning');
-      openAuthRequestsModal();
     }
 
     /**
@@ -2093,6 +2368,8 @@
       if (role === 'SUPERVISOR') {
         lastShownAuthReqIds = new Set();
         lastRenderedAuthSignature = '';
+        lastAuthSyncError = null;
+        pendingAuthForceRefresh = false;
         refreshAuthRequestsFromSources(true, false);
         supervisorAuthPollTimer = setInterval(() => refreshAuthRequestsFromSources(true, false), 4000);
       } else {
@@ -2284,6 +2561,10 @@
       clearInterval(authPollTimer);
       currentUser = null;
       currentPendingAuthReq = null;
+      isSyncingAuthRequest = false;
+      pendingAuthForceRefresh = false;
+      lastAuthSyncError = null;
+      setWaitingSyncStatus('');
       document.getElementById('supervisor-auth-banner')?.classList.add('hidden');
       document.getElementById('sidebar-menu-auth-badge')?.classList.add('hidden');
       document.getElementById('waiting-screen')?.classList.add('hidden');
@@ -3563,6 +3844,7 @@
                 syncOpenAuthModalIfChanged(false);
               }
             } else if (msg.type === 'AUTH_DECISION' && msg.decision) {
+              recentBroadcastPendingMap.delete(msg.decision.reqId);
               handleAuthDecision(msg.decision);
               if (currentUser && currentUser.role === 'SUPERVISOR') {
                 saveAuthDecisionRecord(msg.decision);
@@ -3601,14 +3883,18 @@
         }
       });
 
-      // Segera sinkronkan kembali saat tab ROSP01 / Waiting Page aktif lagi
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible') return;
+      const handleResumeSync = () => {
         if (currentPendingAuthReq) pollMyAuthDecision();
         if (currentUser && currentUser.role === 'SUPERVISOR') {
           refreshAuthRequestsFromSources(true, false);
         }
+      };
+
+      // Segera sinkronkan kembali saat tab atau jendela browser ROSP01 / Waiting Page aktif lagi
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') handleResumeSync();
       });
+      window.addEventListener('focus', handleResumeSync);
 
       clearInterval(gasSyncTimer);
       gasSyncTimer = setInterval(syncPharmacyQueueFromGas, 30000);
