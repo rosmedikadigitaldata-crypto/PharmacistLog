@@ -1060,10 +1060,18 @@
     const SESSION_ENDED_KEY = 'ros_pharmacist_session_ended_v1';
     const AUTH_REQUESTS_KEY = 'ros_pharmacist_auth_requests_v1';
     const AUTH_DECISION_KEY = 'ros_pharmacist_auth_decision_v1';
+    const DEVICE_ID_KEY = 'ros_pharmacist_device_id_v1';
     const SESSION_END_PASSWORD = 'adamjelek';
     const ROLE_PASSWORDS = {
-      'ROS00': 'majubersama08',
-      'ROSP01': 'adamjelek'
+      'ROS00':  'majubersama08',
+      'ROSP01': 'adamjelek',
+      'ROSP02': 'rosp02',
+      'ROSP03': 'rosp03',
+      'ROSP04': 'rosp04',
+      'ROSP05': 'rosp05',
+      'ROSP06': 'rosp06',
+      'ROSP07': 'rosp07',
+      'ROSP08': 'rosp08'
     };
     const BRIDGE_CHANNEL_NAME = 'ros_pharmacy_bridge';
     const UNIT_TYPE_LABELS = {
@@ -1099,6 +1107,20 @@
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
     }
+
+    function getDeviceId() {
+      try {
+        let id = localStorage.getItem(DEVICE_ID_KEY);
+        if (!id) {
+          id = 'DEV-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 8).toUpperCase();
+          localStorage.setItem(DEVICE_ID_KEY, id);
+        }
+        return id;
+      } catch (e) {
+        return 'DEV-SESSION';
+      }
+    }
+    const CURRENT_DEVICE_ID = getDeviceId();
 
     function isPetugasId(userId) {
       return /^ROSP0[2-8]$/.test(String(userId || '').trim().toUpperCase());
@@ -1920,6 +1942,11 @@
             <input id="modal-petugas-name-input" type="text" value="${escapeHtml(existingName)}" placeholder="Masukkan nama petugas..." maxlength="40" autocomplete="name" required
               class="w-full px-4 py-3 rounded-2xl glass-input font-semibold text-sm" />
           </div>
+          <div>
+            <label for="modal-petugas-password-input" class="block text-[11px] font-bold uppercase tracking-wider text-emerald-200 mb-1.5">Password (${id})</label>
+            <input id="modal-petugas-password-input" type="password" placeholder="Masukkan password ${id}..." autocomplete="current-password" required
+              class="w-full px-4 py-3 rounded-2xl glass-input font-semibold text-sm" />
+          </div>
           <div class="flex items-center justify-end gap-2 pt-1">
             <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-full glass-pill hover:bg-white/15 font-bold text-emerald-100">Batal</button>
             <button type="submit" class="px-5 py-2.5 rounded-full bg-emerald-400 hover:bg-emerald-300 text-[#041A13] font-extrabold">Simpan &amp; Masuk</button>
@@ -1932,15 +1959,27 @@
     function submitPetugasLoginModal(e, userId) {
       e.preventDefault();
       const inputEl = document.getElementById('modal-petugas-name-input');
+      const passEl = document.getElementById('modal-petugas-password-input');
       const rawName = inputEl ? inputEl.value.trim() : '';
+      const rawPass = passEl ? passEl.value.trim().toLowerCase() : '';
+      const expectedPass = String(ROLE_PASSWORDS[userId] || userId).toLowerCase();
+
       if (!rawName) {
         showToast('Nama Wajib Diisi', 'Silakan masukkan nama petugas terlebih dahulu.', 'warning');
         inputEl?.focus();
         return;
       }
-      const customName = savePetugasName(userId, rawName);
+      if (rawPass !== expectedPass) {
+        showToast('Password Salah', `Password untuk ${userId} tidak sesuai.`, 'error');
+        if (passEl) {
+          passEl.value = '';
+          passEl.focus();
+        }
+        return;
+      }
+      savePetugasName(userId, rawName);
       closeModal();
-      requestPetugasAuthorization(userId, customName);
+      loginAsUser(userId);
     }
 
     function openEditPetugasNameModal() {
@@ -2383,15 +2422,6 @@
       renderNavigation();
       renderActiveView();
       showToast(`Login (${currentUser.id})`, getUserDisplayName(currentUser.id), 'success');
-
-      if (currentUser.role === 'SUPERVISOR') {
-        const pendingList = loadPendingAuthRequests();
-        if (pendingList.length > 0) {
-          setTimeout(() => {
-            openAuthRequestsModal();
-          }, 250);
-        }
-      }
     }
 
     /**
@@ -2463,7 +2493,6 @@
       const isAdmin = currentUser.role === 'ADMIN';
       const isSup = currentUser.role === 'SUPERVISOR';
       const isPetugas = currentUser.role === 'PETUGAS';
-      const pendingAuthCount = isSup ? loadPendingAuthRequests().length : 0;
       const displayName = getUserDisplayName(currentUser.id);
 
       const navItems = isAdmin
@@ -2515,13 +2544,6 @@
 
           <div class="space-y-1.5">
             <p class="px-2 text-[10px] font-extrabold uppercase tracking-wider text-emerald-200/60">Alat &amp; Data</p>
-            ${isSup ? `
-              <button type="button" onclick="closeSidebar(); openAuthRequestsModal()"
-                class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl glass-subcard hover:bg-white/15 font-bold text-white transition">
-                <span>Otorisasi Login</span>
-                <span class="mono text-[10px] font-extrabold px-2 py-0.5 rounded-full ${pendingAuthCount > 0 ? 'bg-[#EF5A31] text-white neon-under50-badge' : 'bg-white/10 text-emerald-200'}">${pendingAuthCount}</span>
-              </button>
-            ` : ''}
             ${isAdmin ? `
               <button type="button" onclick="closeSidebar(); openLogPasienBridgeModal()"
                 class="w-full text-left px-3.5 py-2.5 rounded-xl bg-rose-900/45 hover:bg-rose-800/60 border border-rose-400/45 font-bold text-rose-100 transition">
@@ -2542,12 +2564,6 @@
               <button type="button" onclick="closeSidebar(); confirmResetDemoData()"
                 class="w-full text-left px-3.5 py-2.5 rounded-xl glass-subcard hover:bg-rose-500/20 border-rose-400/35 font-bold text-rose-200 transition">
                 Reset Data ke Standar
-              </button>
-            ` : ''}
-            ${isPetugas ? `
-              <button type="button" onclick="closeSidebar(); openEditPetugasNameModal()"
-                class="w-full text-left px-3.5 py-2.5 rounded-xl glass-subcard hover:bg-white/15 font-bold text-emerald-100 transition">
-                Ubah Nama Petugas
               </button>
             ` : ''}
           </div>
@@ -2674,7 +2690,6 @@
 
       const isAdmin = currentUser.role === 'ADMIN';
       const isSup = currentUser.role === 'SUPERVISOR';
-      const pendingAuthCount = isSup ? loadPendingAuthRequests().length : 0;
 
       const tabs = isAdmin
         ? [
@@ -2710,20 +2725,6 @@
           </button>
         `;
       }).join('');
-
-      if (isSup) {
-        html += `
-          <button type="button" onclick="openAuthRequestsModal()"
-            class="px-3.5 py-1.5 rounded-full text-xs font-extrabold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition ${
-              pendingAuthCount > 0
-                ? 'bg-[#EF5A31] text-white neon-under50-badge'
-                : 'glass-pill text-orange-200 hover:bg-white/15'
-            }">
-            <span>Otorisasi</span>
-            <span class="mono px-1.5 py-0.2 rounded-full bg-black/25 text-[10px]">${pendingAuthCount}</span>
-          </button>
-        `;
-      }
 
       container.innerHTML = html;
     }
@@ -3945,6 +3946,7 @@
         medId: 'MULTI',
         delta: -totalAbsorbedFromPool,
         user: currentUser.id,
+        deviceId: CURRENT_DEVICE_ID,
         note: `Verifikasi ${unit.id} (Pool: ${totalAbsorbedFromPool})`,
         timestamp: nowWIB
       });
@@ -3966,7 +3968,7 @@
     }
 
     function renderPetugasHistoryView() {
-      const myLogs = appState.auditLogs.filter(l => l.user === currentUser.id);
+      const myLogs = appState.auditLogs.filter(l => l.user === currentUser.id && l.deviceId === CURRENT_DEVICE_ID);
       const customName = getPetugasCustomName(currentUser.id);
 
       return `
@@ -3974,17 +3976,11 @@
           <div>
             <h2 class="text-lg font-extrabold text-white">Riwayat ${currentUser.id}${customName ? ` &bull; ${escapeHtml(customName)}` : ''}</h2>
           </div>
-          ${isPetugasId(currentUser.id) ? `
-            <button type="button" onclick="openEditPetugasNameModal()"
-              class="px-3.5 py-1.5 rounded-full glass-pill hover:bg-white/15 text-emerald-200 text-xs font-extrabold transition">
-              ${customName ? 'Ubah Nama' : '+ Isi Nama'}
-            </button>
-          ` : ''}
         </div>
 
         <div class="glass-card rounded-3xl divide-y divide-white/10 overflow-hidden">
           ${myLogs.length === 0
-            ? `<div class="p-6 text-xs text-emerald-200/75 text-center">Belum ada riwayat pada sesi ini.</div>`
+            ? `<div class="p-6 text-xs text-emerald-200/75 text-center">Belum ada riwayat pada perangkat ini.</div>`
             : myLogs.map(log => renderAuditRow(log)).join('')
           }
         </div>
@@ -4817,17 +4813,6 @@
               handleRemoteSessionEnded(ev.data);
               return;
             }
-            if (ev && ev.data && ev.data.type === 'ROS_AUTH_REQUEST') {
-              if (currentUser && currentUser.role === 'SUPERVISOR') {
-                showToast('Permintaan Login Baru', `${ev.data.payload.userId} (${ev.data.payload.name}) menunggu otorisasi.`, 'info');
-                openAuthRequestsModal();
-              }
-              return;
-            }
-            if (ev && ev.data && ev.data.type === 'ROS_AUTH_DECISION') {
-              handleAuthDecision(ev.data);
-              return;
-            }
             if (ev && ev.data && ev.data.recordId) {
               const res = applyExternalPatientTx(ev.data);
               if (res && res.ok && ev.data.mode !== 'DELETE') {
@@ -4860,19 +4845,6 @@
             try {
               handleRemoteSessionEnded(JSON.parse(ev.newValue));
             } catch (e) {}
-          }
-          if (ev.key === AUTH_DECISION_KEY && ev.newValue) {
-            try {
-              handleAuthDecision(JSON.parse(ev.newValue));
-            } catch (e) {}
-          }
-          if (ev.key === AUTH_REQUESTS_KEY && currentUser && currentUser.role === 'SUPERVISOR') {
-            const pendingList = loadPendingAuthRequests();
-            if (pendingList.length > 0) {
-              const latest = pendingList[0];
-              showToast('Permintaan Login Baru', `${latest.userId} (${latest.name}) menunggu otorisasi.`, 'info');
-              openAuthRequestsModal();
-            }
           }
         });
 
